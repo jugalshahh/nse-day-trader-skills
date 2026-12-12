@@ -1,6 +1,6 @@
 # NSE Day Trader Skills
 
-**11 Claude Code skills for day trading Indian stocks on the NSE**: the US day-trader skill pack, ported to Indian markets and extended.
+**11 Claude Code skills for day trading Indian stocks on the NSE**: [The Day Trader skill](https://github.com/Jakeschincariol/day-trader-skill) by Jake Schincariol, fine-tuned for Indian markets and extended.
 They cover IST hours and NSE holidays, prices in ₹, NSE's price-based tick sizes, circuit limits and GSM surveillance, and Indian brokerage, STT, stamp duty and GST.
 They also add SEBI insider-trading disclosures and a paper broker (StockGPT) that trades NSE stocks with MIS brackets.
 
@@ -87,8 +87,27 @@ The skills read and write a `trader-in/` folder in your project; see [docs/SETUP
 
 ## Credits
 
-Ported from the US **day-trader skill pack** for Claude Code (the `trader-*` skills: scanner, news, analyst, pelosi, entry, exit, timemachine, budget, risk, alerts, broker).
-The trading logic, contracts and safety model come from that pack. This repository adapts it to the NSE and adds the India-specific pieces listed in [docs/COMPARISON.md](docs/COMPARISON.md).
+### Huge thanks to [Jake Schincariol](https://github.com/Jakeschincariol) and [**The Day Trader skill**](https://github.com/Jakeschincariol/day-trader-skill)
 
-Paper broker: [StockGPT](https://stock-gpt-six.vercel.app/).
-Data: NSE public archives, Yahoo Finance (free and unofficial), and StockGPT's API.
+This project would not exist without **[github.com/Jakeschincariol/day-trader-skill](https://github.com/Jakeschincariol/day-trader-skill)**, the original 11 Claude skills for day trading US stocks: free, MIT-licensed, with no signup.
+
+**Everything here stands on that work:**
+- the idea of a full day-trading toolkit as Claude skills;
+- the design of each skill: scanner, news, analyst, entry, exit, Time Machine, budget, risk, alerts, broker, and the Pelosi tracker that inspired `india-insider`;
+- the plain-Python approach that runs on free public data;
+- the safety model: risk PASS, your word-for-word yes, then Allow once;
+- the Time Machine's 10,000-replay simulation.
+
+Most `india-*` scripts are generated straight from Jake's `trader-*` scripts by [`india-common/port.py`](skills/india-common/port.py). This repository only adapts them to the NSE and adds the India-specific pieces listed in [docs/COMPARISON.md](docs/COMPARISON.md).
+
+**If you trade US stocks, use the original:** https://github.com/Jakeschincariol/day-trader-skill. Give it a star.
+
+### Also
+
+- Paper broker: [StockGPT](https://stock-gpt-six.vercel.app/).
+- Data: NSE public archives, Yahoo Finance (free and unofficial), and StockGPT's API.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
+The original Day Trader skill is © 2026 Jake Schincariol, MIT, and its copyright notice is kept as that license requires.
