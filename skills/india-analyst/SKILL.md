@@ -16,6 +16,8 @@ argument-hint: "SYMBOL [SYMBOL ...] [--metrics FILE]"
 
 # india-analyst
 
+> **Python:** the commands below use `py -3` (Windows). On macOS or Linux, run them with `python3` instead. Standard library only, nothing to install.
+
 Results move Indian stocks more than anything else on the calendar, and the
 press release is written to put the best number first. This lines up what the
 company reported, quarter by quarter, and says plainly what changed. For a

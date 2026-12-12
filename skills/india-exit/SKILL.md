@@ -17,6 +17,8 @@ argument-hint: "plan [--stop or-mid|or-low|price:X|pct:X|atr:K] [--target 2R|pri
 
 # india-exit
 
+> **Python:** the commands below use `py -3` (Windows). On macOS or Linux, run them with `python3` instead. Standard library only, nothing to install.
+
 The stop is where the setup has failed. The target is where you take what you
 came for. Both are set BEFORE the entry, written down and handed on. A stop is
 a plan, not a guarantee: a gap or a fast market can fill past it.

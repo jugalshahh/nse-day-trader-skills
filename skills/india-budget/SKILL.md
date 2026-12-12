@@ -17,6 +17,8 @@ argument-hint: "[--limit [PRICE]] [--budget RUPEES]"
 
 # india-budget
 
+> **Python:** the commands below use `py -3` (Windows). On macOS or Linux, run them with `python3` instead. Standard library only, nothing to install.
+
 The stop decides the size: the further away the stop, the fewer shares. For
 India the charges matter too: on a ₹70,000 MIS round trip they are about ₹72,
 so they come out of the max loss before the shares are counted. It writes a

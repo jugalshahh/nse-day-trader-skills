@@ -15,6 +15,8 @@ argument-hint: "run [--until 15:10] [--seed N]"
 
 # india-timemachine
 
+> **Python:** the commands below use `py -3` (Windows). On macOS or Linux, run them with `python3` instead. Standard library only, nothing to install.
+
 If today plays out like the stock's own last 60 days, how often does this
 plan hit the target first, the stop first, or neither? It is a simulation, not
 a prediction. Earnings, news, circuit limits and halts can do things those 60

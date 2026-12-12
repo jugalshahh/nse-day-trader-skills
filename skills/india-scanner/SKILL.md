@@ -17,13 +17,14 @@ argument-hint: "[universe | daily | orb] [--at HH:MM]"
 
 # india-scanner
 
+> **Python:** the commands below use `py -3` (Windows). On macOS or Linux, run them with `python3` instead. Standard library only, nothing to install.
+
 The first step of an NSE day trade. It reads thousands of free charts and
 lists the ones that match a rule. A scan is a list of charts that match a rule,
 not a list of stocks to buy, and a setup is not a prediction. Most people who
 day trade lose money; the scanner does not change that.
 
-Run the scripts with `py -3` (on this machine the MSYS2 `python3` cannot verify
-TLS certificates; the Windows Python can). Run them from the project folder:
+Run them from the project folder:
 every india-* skill reads and writes `trader-in/` there, next to the US
 skills' `trader/`.
 

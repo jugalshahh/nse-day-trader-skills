@@ -17,6 +17,8 @@ description: >-
 
 # india-risk
 
+> **Python:** the commands below use `py -3` (Windows). On macOS or Linux, run them with `python3` instead. Standard library only, nothing to install.
+
 The gate between a proposal and the broker. A BLOCK is final for that order:
 it does not go to the user for a yes and does not go to StockGPT.
 

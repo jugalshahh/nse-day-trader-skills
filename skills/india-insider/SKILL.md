@@ -18,6 +18,8 @@ argument-hint: "[new | list | read URL] [--symbol SYMBOL] [--promoters]"
 
 # india-insider
 
+> **Python:** the commands below use `py -3` (Windows). On macOS or Linux, run them with `python3` instead. Standard library only, nothing to install.
+
 India's closest thing to the US Congress trade tracker: when a company's own
 insiders trade its shares, they have to say so. Within 2 trading days of
 trading more than ₹10 lakh in a quarter they tell the company, and the company

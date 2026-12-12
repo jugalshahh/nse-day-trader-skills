@@ -16,6 +16,8 @@ argument-hint: "[clock | quote | check | add | list | reset]"
 
 # india-alerts
 
+> **Python:** the commands below use `py -3` (Windows). On macOS or Linux, run them with `python3` instead. Standard library only, nothing to install.
+
 ```bash
 py -3 "$HOME/.claude/skills/india-alerts/alerts.py" clock                    # is NSE open, next open
 py -3 "$HOME/.claude/skills/india-alerts/alerts.py" quote RELIANCE M&M        # delayed quotes (Yahoo)

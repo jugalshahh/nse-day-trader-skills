@@ -35,6 +35,7 @@ Plus [`india-common`](skills/india-common/): the build (`port.py`, `extras.py`, 
 
 | Doc | What's in it |
 |---|---|
+| [docs/INSTALL.md](docs/INSTALL.md) | Install on Windows, macOS or Linux, first run, a trading day, updating, troubleshooting |
 | [docs/SETUP.md](docs/SETUP.md) | Install, your ₹ limits step by step, connecting StockGPT, permissions |
 | [docs/COMPARISON.md](docs/COMPARISON.md) | Every skill: what changed against the US original, and what was improved |
 | [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md) | Where each skill gets its data, how fresh it is, and what is not used and why |
@@ -44,22 +45,39 @@ Plus [`india-common`](skills/india-common/): the build (`port.py`, `extras.py`, 
 | [CHANGELOG.md](CHANGELOG.md) | Version history |
 | [stockgpt-backend/](stockgpt-backend/) | The StockGPT backend patch that stores NSE filings, insider trades, quarters, bands and ticks |
 
-## Quick start
+## Install on your own computer
 
-```powershell
-git clone https://github.com/jugalshahh/nse-day-trader-skills.git
-Copy-Item -Recurse nse-day-trader-skills\skills\india-* $HOME\.claude\skills\
-```
+**Step-by-step guide:** [docs/INSTALL.md](docs/INSTALL.md) (Windows, macOS and Linux, about 10 minutes).
 
-Then, in Claude Code, from your project folder:
+**Short version:**
 
-```
-/india-scanner universe
-/india-scanner daily --index nifty200
-```
+1. **Install:** Claude Code and Python 3. No `pip install`, no API keys.
+2. **Download** the skills:
+   ```powershell
+   git clone https://github.com/jugalshahh/nse-day-trader-skills.git
+   ```
+3. **Copy them** into Claude's skills folder.
 
-Python 3 standard library only, no `pip install`. On Windows, run the scripts with `py -3`.
-The skills read and write a `trader-in/` folder in your project; see [docs/SETUP.md](docs/SETUP.md).
+   Windows (PowerShell):
+   ```powershell
+   New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
+   Copy-Item -Recurse -Force nse-day-trader-skills\skills\india-* "$HOME\.claude\skills\"
+   ```
+
+   macOS / Linux:
+   ```bash
+   mkdir -p ~/.claude/skills && cp -r nse-day-trader-skills/skills/india-* ~/.claude/skills/
+   ```
+4. **Open Claude Code in a folder for your trading**, for example `mkdir my-trading`, `cd my-trading`, then `claude`. Type `/india` and the 11 skills appear.
+5. **Try it:**
+   ```
+   /india-scanner universe
+   /india-scanner daily --index nifty50
+   /india-budget set my rules
+   ```
+6. **Optional:** connect the StockGPT paper broker for orders; see [INSTALL.md, Step 6](docs/INSTALL.md#step-6-optional-connect-the-stockgpt-paper-broker).
+
+Your settings, watchlist and plans live in `trader-in/` inside that folder.
 
 ## Highlights
 

@@ -18,6 +18,8 @@ argument-hint: "[--tickers SYMBOL ...] [--hours N]"
 
 # india-news
 
+> **Python:** the commands below use `py -3` (Windows). On macOS or Linux, run them with `python3` instead. Standard library only, nothing to install.
+
 A chart can look perfect and still be about to gap on a results date, a
 pledge invocation or a SEBI order. Before a setup becomes a trade, this reads
 the feeds that carry those first, and tells you only what is new.

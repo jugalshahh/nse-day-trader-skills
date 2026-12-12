@@ -16,6 +16,8 @@ argument-hint: "[check | watch | watchlist] SYMBOL"
 
 # india-entry
 
+> **Python:** the commands below use `py -3` (Windows). On macOS or Linux, run them with `python3` instead. Standard library only, nothing to install.
+
 The Entry Timer turns a setup into one moment: the bar that confirms it. A
 price that pokes above the high in the middle of a bar is not an entry. A bar
 that CLOSES above it is. It never buys anything.

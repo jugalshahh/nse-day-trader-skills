@@ -19,6 +19,8 @@ argument-hint: "[order number]"
 
 # india-broker
 
+> **Python:** the commands below use `py -3` (Windows). On macOS or Linux, run them with `python3` instead. Standard library only, nothing to install.
+
 The last step, and the only one that can place an order. Paper money on
 StockGPT, and even then three gates, every time:
 
