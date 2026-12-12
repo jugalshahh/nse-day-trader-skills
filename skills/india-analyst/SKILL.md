@@ -16,6 +16,8 @@ argument-hint: "SYMBOL [SYMBOL ...] [--metrics FILE]"
 
 # india-analyst
 
+> 🚧 **In development:** only about 5 quarters out of the box, and EPS is usually approximate (`~`) unless results are imported. See the README's [Work in progress](../../README.md#-work-in-progress) section.
+
 > **Python:** the commands below use `py -3` (Windows). On macOS or Linux, run them with `python3` instead. Standard library only, nothing to install.
 
 Results move Indian stocks more than anything else on the calendar, and the

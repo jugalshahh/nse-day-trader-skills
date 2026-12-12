@@ -9,21 +9,23 @@ They also add SEBI insider-trading disclosures and a paper broker (StockGPT) tha
 
 ---
 
+> 🚧 **Work in progress.** 8 of the 11 skills are fully working for paper trading. Three still need development: **india-analyst**, **india-insider** and **india-timemachine**, mainly because of data limits. See [Work in progress](#-work-in-progress) below.
+
 ## The 11 skills
 
-| # | Skill | Replaces (US) | What it does |
-|---|---|---|---|
-| 1 | [`india-scanner`](skills/india-scanner/SKILL.md) | trader-scanner | Builds the NSE universe from NSE's `EQUITY_L.csv` (2,428 EQ stocks), runs daily setups and 9:15–9:30 opening-range breakouts; `--index nifty50/nifty200/...` |
-| 2 | [`india-news`](skills/india-news/SKILL.md) | trader-news | StockGPT news finder + NSE corporate announcements + stored NSE filings + Yahoo, new-only, tagged, `!` on filings that move stocks |
-| 3 | [`india-analyst`](skills/india-analyst/SKILL.md) | trader-analyst | Quarterly results in ₹ crore by Indian fiscal quarter (Q2 FY27…), YoY, margins, TTM, EPS, next results date |
-| 4 | [`india-insider`](skills/india-insider/SKILL.md) | trader-pelosi | SEBI PIT insider trades (promoters, directors, KMP) from NSE's XBRL filings, with exact ₹ amounts, holding before/after, filing lag |
-| 5 | [`india-entry`](skills/india-entry/SKILL.md) | trader-entry | Times the entry: first 5-minute bar to close above the opening range, checked against StockGPT's quote and NSE's official day range |
-| 6 | [`india-exit`](skills/india-exit/SKILL.md) | trader-exit | Stop and target before the entry, on NSE's monthly tick grid, flat by 15:10 IST (before the 15:20 MIS square-off) |
-| 7 | [`india-timemachine`](skills/india-timemachine/SKILL.md) | trader-timemachine | 10,000 replays from the stock's own 75-bar sessions plus history; `calibrate` tests whether its odds come true |
-| 8 | [`india-budget`](skills/india-budget/SKILL.md) | trader-budget | Sizes the trade so loss at the stop **plus round-trip Indian charges** fits your ₹ max loss |
-| 9 | [`india-risk`](skills/india-risk/SKILL.md) | trader-risk | PASS/BLOCK gate: stop, ₹ limits with charges, IST window, NSE holidays, tick grid, circuit limits, GSM, T2T series |
-| 10 | [`india-alerts`](skills/india-alerts/SKILL.md) | trader-alerts | NSE clock and holidays, stop/target/flat-by alerts, quotes from Yahoo or StockGPT |
-| 11 | [`india-broker`](skills/india-broker/SKILL.md) | trader-broker | Order tickets for the StockGPT paper broker (MIS/CNC, SL-M + target brackets), word-for-word yes, MCP server included |
+| # | Skill | Replaces (US) | What it does | Status |
+|---|---|---|---|---|
+| 1 | [`india-scanner`](skills/india-scanner/SKILL.md) | trader-scanner | Builds the NSE universe from NSE's `EQUITY_L.csv` (2,428 EQ stocks), runs daily setups and 9:15–9:30 opening-range breakouts; `--index nifty50/nifty200/...` | ✅ working |
+| 2 | [`india-news`](skills/india-news/SKILL.md) | trader-news | StockGPT news finder + NSE corporate announcements + stored NSE filings + Yahoo, new-only, tagged, `!` on filings that move stocks | ✅ working |
+| 3 | [`india-analyst`](skills/india-analyst/SKILL.md) | trader-analyst | Quarterly results in ₹ crore by Indian fiscal quarter (Q2 FY27…), YoY, margins, TTM, EPS, next results date | 🚧 [in development](#-work-in-progress) |
+| 4 | [`india-insider`](skills/india-insider/SKILL.md) | trader-pelosi | SEBI PIT insider trades (promoters, directors, KMP) from NSE's XBRL filings, with exact ₹ amounts, holding before/after, filing lag | 🚧 [in development](#-work-in-progress) |
+| 5 | [`india-entry`](skills/india-entry/SKILL.md) | trader-entry | Times the entry: first 5-minute bar to close above the opening range, checked against StockGPT's quote and NSE's official day range | ✅ working |
+| 6 | [`india-exit`](skills/india-exit/SKILL.md) | trader-exit | Stop and target before the entry, on NSE's monthly tick grid, flat by 15:10 IST (before the 15:20 MIS square-off) | ✅ working |
+| 7 | [`india-timemachine`](skills/india-timemachine/SKILL.md) | trader-timemachine | 10,000 replays from the stock's own 75-bar sessions plus history; `calibrate` tests whether its odds come true | 🚧 [in development](#-work-in-progress) |
+| 8 | [`india-budget`](skills/india-budget/SKILL.md) | trader-budget | Sizes the trade so loss at the stop **plus round-trip Indian charges** fits your ₹ max loss | ✅ working |
+| 9 | [`india-risk`](skills/india-risk/SKILL.md) | trader-risk | PASS/BLOCK gate: stop, ₹ limits with charges, IST window, NSE holidays, tick grid, circuit limits, GSM, T2T series | ✅ working |
+| 10 | [`india-alerts`](skills/india-alerts/SKILL.md) | trader-alerts | NSE clock and holidays, stop/target/flat-by alerts, quotes from Yahoo or StockGPT | ✅ working |
+| 11 | [`india-broker`](skills/india-broker/SKILL.md) | trader-broker | Order tickets for the StockGPT paper broker (MIS/CNC, SL-M + target brackets), word-for-word yes, MCP server included | ✅ working |
 
 Plus [`india-common`](skills/india-common/): the build (`port.py`, `extras.py`, `snippets/`) that generates most of the scripts from the US pack.
 
@@ -78,6 +80,39 @@ Plus [`india-common`](skills/india-common/): the build (`port.py`, `extras.py`, 
 6. **Optional:** connect the StockGPT paper broker for orders; see [INSTALL.md, Step 6](docs/INSTALL.md#step-6-optional-connect-the-stockgpt-paper-broker).
 
 Your settings, watchlist and plans live in `trader-in/` inside that folder.
+
+## 🚧 Work in progress
+
+This project is **still under development**. Every skill runs, but these three are not where they should be yet:
+
+### india-analyst: short results history, approximate EPS
+- Out of the box it sees only **about 5 quarters** (what Yahoo Finance gives through StockGPT), not the 8+ the US version reads from SEC EDGAR. Year-on-year growth is often missing for the older quarters.
+- **EPS is usually approximate** (shown as `~38.37`): net profit ÷ today's shares outstanding. A buyback, bonus or split since then makes it wrong. India has no free, script-readable equivalent of the SEC's XBRL API.
+- **Being worked on:** the [StockGPT backend patch](stockgpt-backend/) keeps every quarter it sees, so history grows by one quarter each results season. Reported results can be imported from results filings. Not deployed yet.
+
+### india-insider: no live insider-trading feed
+- **NSE's insider-trading RSS feed has not updated since 2 May 2026**, so the skill cannot see recent filings on its own.
+- NSE's website and BSE's API block scripts, and this project does not work around that.
+- **Workaround today:** download the CSV from NSE's *Corporate filings → Insider trading* page in your browser, then run `insider.py import FILE.csv`.
+- **Being worked on:** the backend collector stores every filing it sees. A reliable live source is still needed.
+
+### india-timemachine: the tool works, the forecasts are weak
+- A walk-forward test on **1,149 Nifty 50 breakouts** ([details](docs/VALIDATION.md#time-machine-calibration-walk-forward)) found:
+  - its odds beat the plain past hit rate by only about 6 % (Brier score);
+  - **"toward the target" verdicts were right just 24 % of the time**;
+  - the odds are too extreme: low ones too low, high ones too high.
+- Only about **40 sessions per stock** of 5-minute history, because Yahoo keeps 60 days.
+- **Treat its verdicts as a rough guide, not a signal.** Fixing the simulation's spread and getting longer bar history (for example from a broker data API) is the next step.
+
+### Also not done yet (all skills)
+- **The strategy itself is about break-even.** The opening-range breakout rule averaged **+0.06 R a trade before charges**. These are tools, not a proven edge.
+- **No truly independent second price feed.** StockGPT's quotes also come from Yahoo.
+- **Not checked yet:** NSE's ASM/ESM surveillance lists, F&O dynamic price bands, and the 2027 NSE holidays (not yet published).
+- **Tested on Windows only** so far.
+
+The full list is in [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
+
+**Help wanted:** issues and pull requests are welcome, especially a free, allowed source for NSE/BSE insider trades or quarterly EPS, and better calibration for the Time Machine.
 
 ## Highlights
 

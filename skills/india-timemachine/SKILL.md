@@ -15,6 +15,8 @@ argument-hint: "run [--until 15:10] [--seed N]"
 
 # india-timemachine
 
+> 🚧 **In development:** on 1,149 past Nifty 50 breakouts its odds were only about 6 % better than the plain hit rate, and "toward the target" verdicts were right 24 % of the time. Use it as a rough guide. See [Work in progress](../../README.md#-work-in-progress).
+
 > **Python:** the commands below use `py -3` (Windows). On macOS or Linux, run them with `python3` instead. Standard library only, nothing to install.
 
 If today plays out like the stock's own last 60 days, how often does this

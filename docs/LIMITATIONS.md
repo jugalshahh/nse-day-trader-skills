@@ -1,5 +1,7 @@
 # Known limitations
 
+> 🚧 This project is still under development. The three skills that most need work are **india-analyst** (short results history, approximate EPS), **india-insider** (no live insider feed) and **india-timemachine** (weak forecasts).
+
 - **The strategy is about break-even.** On 1,149 Nifty 50 opening-range breakouts the rule averaged +0.06 R a trade *before* charges, and charges take most of that. These are tools, not an edge.
 - **The time machine's "toward the target" verdicts are unreliable:** right 24 % of the time in calibration. Its spread is too narrow: low odds are too pessimistic and high odds too optimistic.
 - **There is no independent second price feed.** StockGPT's quotes come from Yahoo too, so the entry cross-check confirms the broker sees the same price, not a second market. A real second source needs a broker data API (Upstox, Dhan, Kite…).

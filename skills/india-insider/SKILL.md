@@ -18,6 +18,8 @@ argument-hint: "[new | list | read URL] [--symbol SYMBOL] [--promoters]"
 
 # india-insider
 
+> 🚧 **In development:** NSE's insider-trading feed has been stale since 2 May 2026, so recent filings need the CSV import (`insider.py import FILE.csv`). See [Work in progress](../../README.md#-work-in-progress).
+
 > **Python:** the commands below use `py -3` (Windows). On macOS or Linux, run them with `python3` instead. Standard library only, nothing to install.
 
 India's closest thing to the US Congress trade tracker: when a company's own
