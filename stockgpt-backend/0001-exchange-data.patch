@@ -1,0 +1,1177 @@
+From 8ab3a761da08b5d8338c96ef73efcd0c8f7f9db5 Mon Sep 17 00:00:00 2001
+From: jugalshahh <shahjugaln567@gmail.com>
+Date: Sat, 12 Dec 2026 03:10:21 +0530
+Subject: [PATCH] feat(exchange): store NSE filings, insider trades, quarterly
+ results; price bands and ticks
+
+A background collector polls NSE's public RSS feeds (announcements, corporate
+actions, results notices, insider trading) every 2 minutes and keeps every item,
+so a company's filing history grows past NSE's short RSS window. Insider XBRL
+filings are parsed into rows; announcement XBRLs give the NSE symbol.
+
+Every quarter Yahoo returns is now kept (quarter_result), with EPS reported or
+approximated from net profit / shares outstanding (marked approx), so results
+history grows past Yahoo's ~5 quarters. Imported results-file numbers win.
+
+New endpoints: /api/filings/latest, /api/filings/{symbol},
+/api/insider/latest, /api/fundamentals/{symbol}/quarters,
+/api/market/band/{symbol} (NSE price band, circuit limits, GSM stage from
+sec_list.csv + the official bhavcopy close), /api/market/tick/{symbol}
+(NSE's monthly tick from the official month-end close, circular
+NSE/CMTR/67133), /api/market/bhavcopy/{symbol}, /api/exchange/status.
+Admin (ADMIN_TOKEN): /api/admin/exchange/sync and CSV imports of the files
+NSE's website downloads (insider trading, announcements) plus a quarterly
+results template. DISABLE_EXCHANGE_FEED=1 turns the collector off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ backend/exchange_feed.py      | 616 ++++++++++++++++++++++++++++++++++
+ backend/fundamentals.py       |   7 +
+ backend/main.py               |  44 ++-
+ backend/models.py             |  64 ++++
+ backend/routers/exchange.py   | 124 +++++++
+ backend/test_exchange_feed.py | 202 +++++++++++
+ 6 files changed, 1056 insertions(+), 1 deletion(-)
+ create mode 100644 backend/exchange_feed.py
+ create mode 100644 backend/routers/exchange.py
+ create mode 100644 backend/test_exchange_feed.py
+
+diff --git a/backend/exchange_feed.py b/backend/exchange_feed.py
+new file mode 100644
+index 0000000..61a93af
+--- /dev/null
++++ b/backend/exchange_feed.py
+@@ -0,0 +1,616 @@
++"""
++NSE exchange data that NSE publishes as plain public files, collected and kept.
++
++What NSE serves without a browser session (nsearchives.nseindia.com) and what this module does with it:
++
++  RSS feeds        Online_announcements, Corporate_action, Financial_Results, Insider_Trading. Each holds only
++                   the newest few items, so a background collector polls them every couple of minutes and stores
++                   every item it sees (`exchange_filing`). The history starts the day the collector starts and
++                   grows from there. Insider-trading items link an XBRL file: each one is parsed into rows
++                   (`insider_trade`). Announcement items link a REG30 XBRL file, read for the NSE symbol.
++  sec_list.csv     every security's price band (2/5/10/20 %, "No Band" for F&O stocks) and its GSM stage.
++  bhavcopy         sec_bhavdata_full_DDMMYYYY.csv: the official OHLC and close of every security each day.
++                   With the band it gives the day's circuit limits; the close on the last trading day of a
++                   month sets NSE's tick for the next month (circular NSE/CMTR/67133).
++
++NSE's www.nseindia.com/api pages need a browser session and are not used. History before the collector started
++comes from files the user downloads from NSE's website and imports (`import_*`, admin endpoints).
++
++Every request sends an honest User-Agent and the collector pauses between requests.
++"""
++import csv
++import hashlib
++import io
++import logging
++import os
++import re
++import threading
++import time
++import xml.etree.ElementTree as ET
++from datetime import date, datetime, timedelta, timezone
++from typing import Dict, List, Optional, Tuple
++
++import requests
++from sqlmodel import Session, select
++
++from models import ExchangeFiling, InsiderTrade, QuarterResult, engine
++
++logger = logging.getLogger("stockgpt.exchange")
++
++UA = os.environ.get("EXCHANGE_USER_AGENT", "StockGPT/1.0 (paper-trading research app; reads NSE public files)")
++ARCHIVE = "https://nsearchives.nseindia.com"
++FEEDS = {
++    "announcement": ARCHIVE + "/content/RSS/Online_announcements.xml",
++    "corporate_action": ARCHIVE + "/content/RSS/Corporate_action.xml",
++    "results": ARCHIVE + "/content/RSS/Financial_Results.xml",
++    "insider": ARCHIVE + "/content/RSS/Insider_Trading.xml",
++}
++SEC_LIST_URL = ARCHIVE + "/content/equities/sec_list.csv"
++BHAV_URL = ARCHIVE + "/products/content/sec_bhavdata_full_%s.csv"     # DDMMYYYY
++IST = timezone(timedelta(hours=5, minutes=30))
++PAUSE = 0.7
++TICK_BANDS = ((250.0, 0.01, False), (1000.0, 0.05, True), (5000.0, 0.10, True), (10000.0, 0.50, True),
++              (20000.0, 1.00, True))
++PROMOTER_RE = re.compile(r"promoter|director|key managerial|kmp|designated|immediate relative", re.I)
++
++
++class ExchangeError(Exception):
++    pass
++
++
++# ------------------------------------------------------------------ http
++
++_session = requests.Session()
++_session.headers.update({"User-Agent": UA, "Accept": "*/*"})
++_http_lock = threading.Lock()
++_last_request = 0.0
++
++
++def http_get(url: str, timeout: float = 25.0) -> bytes:
++    global _last_request
++    with _http_lock:
++        wait = PAUSE - (time.time() - _last_request)
++        if wait > 0:
++            time.sleep(wait)
++        _last_request = time.time()
++    try:
++        r = _session.get(url, timeout=timeout)
++    except requests.RequestException as e:
++        raise ExchangeError(f"could not reach {url.split('/')[2]}: {e}")
++    if r.status_code != 200:
++        raise ExchangeError(f"HTTP {r.status_code} for {url}")
++    return r.content
++
++
++# ------------------------------------------------------------------ parsing (pure functions, unit-tested)
++
++def _uid(*parts) -> str:
++    return hashlib.sha1("|".join(str(p or "") for p in parts).encode("utf-8")).hexdigest()
++
++
++def parse_nse_time(text: str) -> Optional[datetime]:
++    """'12-Dec-2026 01:04:37' or '02-May-2026 16:46' (IST) -> aware UTC datetime."""
++    text = (text or "").strip()
++    for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%b-%Y %H:%M", "%d-%b-%Y"):
++        try:
++            return datetime.strptime(text, fmt).replace(tzinfo=IST).astimezone(timezone.utc)
++        except ValueError:
++            continue
++    return None
++
++
++def _clean(s: Optional[str]) -> str:
++    return re.sub(r"\s+", " ", (s or "")).strip()
++
++
++def parse_feed(xml_bytes: bytes, category: str) -> List[Dict]:
++    """An NSE RSS feed -> [{uid, company, subject, details, link, published_at, published_raw, category}]."""
++    try:
++        root = ET.fromstring(xml_bytes)
++    except ET.ParseError as e:
++        raise ExchangeError(f"NSE's {category} feed is not valid XML: {e}")
++    out = []
++    for it in root.iter("item"):
++        title, link = _clean(it.findtext("title")), _clean(it.findtext("link"))
++        desc, raw = _clean(it.findtext("description")), _clean(it.findtext("pubDate"))
++        company, subject = title, ""
++        if category == "announcement":
++            m = re.search(r"\|SUBJECT:\s*(.+)$", desc)
++            subject = _clean(m.group(1)) if m else desc
++        elif category == "corporate_action":
++            company, _, ex = title.partition(" - Ex-Date:")
++            m = re.search(r"PURPOSE:([^|]+)", desc)
++            subject = _clean(m.group(1)) if m else desc
++            if ex:
++                subject += " (ex-date %s)" % _clean(ex)
++        elif category == "results":
++            m = re.search(r"RELATING TO:([^|]+)", desc)
++            p = re.search(r"PERIOD ENDED:\s*([^|]+)", desc)
++            subject = "Financial results: %s%s" % (_clean(m.group(1)) if m else "", (", period ended " + _clean(p.group(1))) if p else "")
++        elif category == "insider":
++            subject = "Insider trading disclosure (SEBI PIT 7(2)): " + desc.replace("TYPE OF SECURITY :", "").strip()
++        out.append({"uid": _uid(category, link, title, raw), "company": _clean(company), "subject": subject,
++                    "details": desc, "link": link, "published_at": parse_nse_time(raw), "published_raw": raw,
++                    "category": category})
++    return out
++
++
++def _xbrl_facts(xml_bytes: bytes) -> Dict[str, Dict[str, str]]:
++    """{contextRef: {tag: text}} from an XBRL instance."""
++    try:
++        root = ET.fromstring(xml_bytes)
++    except ET.ParseError as e:
++        raise ExchangeError(f"the filing is not valid XML: {e}")
++    ctx: Dict[str, Dict[str, str]] = {}
++    for el in root.iter():
++        ref = el.get("contextRef")
++        if ref and el.text is not None:
++            ctx.setdefault(ref, {})[el.tag.split("}")[-1]] = el.text.strip()
++    return ctx
++
++
++def xbrl_symbol(xml_bytes: bytes) -> Tuple[Optional[str], Optional[str]]:
++    """(NSE symbol, company name) from any NSE XBRL filing."""
++    for f in _xbrl_facts(xml_bytes).values():
++        sym = f.get("NSESymbol") or f.get("Symbol")
++        if sym:
++            return sym.strip().upper(), f.get("NameOfTheCompany")
++    return None, None
++
++
++def _num(x) -> Optional[float]:
++    try:
++        return float(str(x).replace(",", "").strip())
++    except (TypeError, ValueError):
++        return None
++
++
++def parse_insider_xbrl(xml_bytes: bytes, url: str = "") -> Tuple[Dict, List[Dict]]:
++    """An insider-trading XBRL -> (company, [transaction rows]) with the field names of `insider_trade`."""
++    ctx = _xbrl_facts(xml_bytes)
++    company: Dict[str, str] = {}
++    for f in ctx.values():
++        if "NameOfTheCompany" in f or "NSESymbol" in f:
++            company.update(f)
++    sym = (company.get("NSESymbol") or "").upper()
++    rows = []
++    for ref in sorted(ctx):
++        f = ctx[ref]
++        if "NameOfThePerson" not in f:
++            continue
++        rows.append({
++            "uid": _uid(url, ref), "symbol": sym, "company": company.get("NameOfTheCompany") or "",
++            "person": f.get("NameOfThePerson") or "", "person_category": f.get("CategoryOfPerson") or "",
++            "instrument": f.get("TypeOfInstrument") or "",
++            "txn_type": f.get("SecuritiesAcquiredOrDisposedTransactionType") or "",
++            "mode": f.get("ModeOfAcquisitionOrDisposal") or "",
++            "qty": _num(f.get("SecuritiesAcquiredOrDisposedNumberOfSecurity")),
++            "value_inr": _num(f.get("SecuritiesAcquiredOrDisposedValueOfSecurity")),
++            "before_qty": _num(f.get("SecuritiesHeldPriorToAcquisitionOrDisposalNumberOfSecurity")),
++            "before_pct": _num(f.get("SecuritiesHeldPriorToAcquisitionOrDisposalPercentageOfShareholding")),
++            "after_qty": _num(f.get("SecuritiesHeldPostAcquistionOrDisposalNumberOfSecurity")),
++            "after_pct": _num(f.get("SecuritiesHeldPostAcquistionOrDisposalPercentageOfShareholding")),
++            "trade_from": f.get("DateOfAllotmentAdviceOrAcquisitionOfSharesOrSaleOfSharesSpecifyFromDate"),
++            "trade_to": f.get("DateOfAllotmentAdviceOrAcquisitionOfSharesOrSaleOfSharesSpecifyToDate"),
++            "intimated_on": f.get("DateOfIntimationToCompany"),
++            "exchange": f.get("ExchangeOnWhichTheTradeWasExecuted") or "", "xbrl_url": url,
++        })
++    return {"symbol": sym, "name": company.get("NameOfTheCompany")}, rows
++
++
++def parse_sec_list(text: str) -> Dict[str, Dict]:
++    """sec_list.csv -> {SYMBOL: {series, band (float or None for 'No Band'), remark}} (EQ preferred)."""
++    out: Dict[str, Dict] = {}
++    for r in csv.DictReader(io.StringIO(text.lstrip("﻿"))):
++        sym = (r.get("Symbol") or "").strip().upper()
++        if not sym:
++            continue
++        band = (r.get("Band") or "").strip()
++        rec = {"series": (r.get("Series") or "").strip(), "band": _num(band), "band_text": band,
++               "remark": "" if _clean(r.get("Remarks")) in ("-", "") else _clean(r.get("Remarks"))}
++        if sym not in out or rec["series"] == "EQ":
++            out[sym] = rec
++    return out
++
++
++def parse_bhavcopy(text: str) -> Dict[str, Dict]:
++    """sec_bhavdata_full -> {SYMBOL: {series, date, prev_close, open, high, low, close, ...}} (EQ preferred)."""
++    out: Dict[str, Dict] = {}
++    reader = csv.reader(io.StringIO(text.lstrip("﻿")))
++    head = [h.strip().upper() for h in next(reader, [])]
++    for row in reader:
++        rec = {h: (row[i].strip() if i < len(row) else "") for i, h in enumerate(head)}
++        sym = rec.get("SYMBOL", "").upper()
++        if not sym:
++            continue
++        item = {"series": rec.get("SERIES", ""), "date": rec.get("DATE1", ""),
++                "prev_close": _num(rec.get("PREV_CLOSE")), "open": _num(rec.get("OPEN_PRICE")),
++                "high": _num(rec.get("HIGH_PRICE")), "low": _num(rec.get("LOW_PRICE")),
++                "close": _num(rec.get("CLOSE_PRICE")), "last": _num(rec.get("LAST_PRICE")),
++                "volume": _num(rec.get("TTL_TRD_QNTY")), "delivery_pct": _num(rec.get("DELIV_PER"))}
++        if sym not in out or item["series"] == "EQ":
++            out[sym] = item
++    return out
++
++
++def tick_for_price(price: float) -> float:
++    p = float(price)
++    for edge, t, inclusive in TICK_BANDS:
++        if p < edge or (inclusive and p == edge):
++            return t
++    return 5.00
++
++
++def _round_to(x: float, step: float, down: bool) -> float:
++    import math
++    n = x / step
++    n = math.floor(n + 1e-9) if down else math.ceil(n - 1e-9)
++    return round(n * step, 2)
++
++
++def circuit_limits(prev_close: float, band_pct: float, tick: float) -> Tuple[float, float]:
++    """NSE's price band around the previous close, on the tick grid (upper rounded down, lower rounded up)."""
++    upper = _round_to(prev_close * (1 + band_pct / 100.0), tick, down=True)
++    lower = _round_to(prev_close * (1 - band_pct / 100.0), tick, down=False)
++    return upper, lower
++
++
++# ------------------------------------------------------------------ daily reference files (cached)
++
++_daily_cache: Dict[str, Tuple[float, object]] = {}
++_daily_lock = threading.Lock()
++
++
++def _cached(key: str, ttl: float, loader):
++    with _daily_lock:
++        hit = _daily_cache.get(key)
++        if hit and time.time() - hit[0] < ttl:
++            return hit[1]
++    value = loader()
++    with _daily_lock:
++        _daily_cache[key] = (time.time(), value)
++    return value
++
++
++def sec_list() -> Dict[str, Dict]:
++    return _cached("sec_list", 6 * 3600, lambda: parse_sec_list(http_get(SEC_LIST_URL).decode("utf-8", "replace")))
++
++
++def bhavcopy(day: date) -> Optional[Dict[str, Dict]]:
++    """The bhavcopy of one day, or None if NSE has none (a holiday, or not published yet)."""
++    def load():
++        try:
++            return parse_bhavcopy(http_get(BHAV_URL % day.strftime("%d%m%Y")).decode("utf-8", "replace"))
++        except ExchangeError:
++            return None
++    return _cached("bhav-" + day.isoformat(), 6 * 3600 if day >= date.today() - timedelta(days=1) else 7 * 86400, load)
++
++
++def latest_bhavcopy(before: Optional[date] = None, back: int = 10) -> Tuple[Optional[date], Optional[Dict[str, Dict]]]:
++    """The newest bhavcopy strictly before `before` (default: today, IST, inclusive of today after 18:30)."""
++    now_ist = datetime.now(IST)
++    d = before or (now_ist.date() + timedelta(days=1 if now_ist.hour >= 19 else 0))
++    for k in range(1, back + 1):
++        day = d - timedelta(days=k)
++        if day.weekday() >= 5:
++            continue
++        data = bhavcopy(day)
++        if data:
++            return day, data
++    return None, None
++
++
++def tick_info(symbol: str, month: Optional[str] = None) -> Dict:
++    """NSE's tick for `symbol` in `month` (YYYY-MM), from the official close on the last trading day before it."""
++    sym = symbol.upper().replace(".NS", "")
++    first = date.fromisoformat((month or datetime.now(IST).strftime("%Y-%m")) + "-01")
++    day, data = latest_bhavcopy(before=first)
++    if not data or sym not in data or not data[sym].get("close"):
++        raise ExchangeError(f"no official close for {sym} before {first.isoformat()}")
++    close = data[sym]["close"]
++    return {"symbol": sym, "month": first.strftime("%Y-%m"), "tick": tick_for_price(close), "ref_close": close,
++            "ref_date": day.isoformat(), "source": "NSE bhavcopy (official close), circular NSE/CMTR/67133"}
++
++
++def band_info(symbol: str) -> Dict:
++    """Today's price band and circuit limits for `symbol`, plus its surveillance remark (GSM stage)."""
++    sym = symbol.upper().replace(".NS", "")
++    sl = sec_list().get(sym)
++    day, data = latest_bhavcopy()
++    bar = (data or {}).get(sym)
++    if sl is None and bar is None:
++        raise ExchangeError(f"{sym} is not in NSE's security list")
++    prev_close = bar.get("close") if bar else None
++    out = {"symbol": sym, "series": (sl or {}).get("series"), "band_pct": (sl or {}).get("band"),
++           "band_text": (sl or {}).get("band_text"), "surveillance": (sl or {}).get("remark") or None,
++           "prev_close": prev_close, "prev_close_date": day.isoformat() if day else None,
++           "upper": None, "lower": None, "tick": None,
++           "source": "NSE sec_list.csv + bhavcopy (official close)"}
++    try:
++        out["tick"] = tick_info(sym)["tick"]
++    except ExchangeError:
++        out["tick"] = tick_for_price(prev_close) if prev_close else None
++    if out["band_pct"] and prev_close and out["tick"]:
++        out["upper"], out["lower"] = circuit_limits(prev_close, out["band_pct"], out["tick"])
++    elif out["band_text"] == "No Band":
++        out["note"] = ("No fixed band: an F&O stock. NSE applies a dynamic price band (10% at the start) and "
++                       "widens it during the day after a cooling-off when it is hit.")
++    return out
++
++
++# ------------------------------------------------------------------ storage
++
++def _name_key(name: str) -> str:
++    s = re.sub(r"[^a-z0-9 ]", " ", (name or "").lower())
++    s = re.sub(r"\b(limited|ltd|the|india|co|company|corporation|corp|inc)\b", " ", s)
++    return re.sub(r"\s+", "", s)
++
++
++_name_map: Dict[str, str] = {}
++
++
++def symbol_for_company(name: str) -> Optional[str]:
++    global _name_map
++    if not _name_map:
++        try:
++            from market_data import market_data
++            _name_map = {_name_key(c["name"]): c["symbol"] for c in market_data._nse_symbols_catalog if c.get("name")}
++        except Exception as e:                        # pragma: no cover
++            logger.warning("No company catalog for symbol matching: %s", e)
++    return _name_map.get(_name_key(name))
++
++
++def store_filings(items: List[Dict]) -> int:
++    if not items:
++        return 0
++    new = 0
++    with Session(engine) as s:
++        seen = set(s.exec(select(ExchangeFiling.uid).where(ExchangeFiling.uid.in_([i["uid"] for i in items]))).all())
++        for i in items:
++            if i["uid"] in seen:
++                continue
++            s.add(ExchangeFiling(**{k: i.get(k) for k in ("uid", "symbol", "company", "category", "subject", "details",
++                                                            "published_at", "published_raw", "link")},
++                                 source=i.get("source") or "NSE RSS"))
++            seen.add(i["uid"])
++            new += 1
++        s.commit()
++    return new
++
++
++def store_insider(rows: List[Dict], filed_at: Optional[datetime], source: str = "NSE XBRL") -> int:
++    if not rows:
++        return 0
++    new = 0
++    with Session(engine) as s:
++        seen = set(s.exec(select(InsiderTrade.uid).where(InsiderTrade.uid.in_([r["uid"] for r in rows]))).all())
++        for r in rows:
++            if r["uid"] in seen or not r.get("symbol"):
++                continue
++            s.add(InsiderTrade(**r, filed_at=filed_at, source=source))
++            seen.add(r["uid"])
++            new += 1
++        s.commit()
++    return new
++
++
++def store_quarters(symbol: str, quarterly: List[Dict], shares_outstanding: Optional[float] = None,
++                   source: str = "Yahoo Finance") -> int:
++    """Upsert every quarter Yahoo returned. EPS: reported when Yahoo has it; otherwise net profit / shares
++    outstanding today, marked approx (a buyback, bonus or split since then makes it off)."""
++    n = 0
++    with Session(engine) as s:
++        for q in quarterly or []:
++            end = q.get("date")
++            if not end:
++                continue
++            eps, basis = q.get("eps"), "reported" if q.get("eps") is not None else ""
++            if eps is None and q.get("net_profit") is not None and shares_outstanding:
++                eps, basis = round(q["net_profit"] * 1e7 / shares_outstanding, 2), "approx: net profit / shares outstanding now"
++            row = s.exec(select(QuarterResult).where(QuarterResult.symbol == symbol,
++                                                     QuarterResult.period_end == end)).first()
++            if row is None:
++                row = QuarterResult(symbol=symbol, period_end=end)
++            elif row.source.startswith("import") and source == "Yahoo Finance":
++                continue                                 # an imported filing number wins over Yahoo
++            row.revenue_cr = q.get("revenue", row.revenue_cr)
++            row.operating_profit_cr = q.get("operating_profit", row.operating_profit_cr)
++            row.ebitda_cr = q.get("ebitda", row.ebitda_cr)
++            row.net_profit_cr = q.get("net_profit", row.net_profit_cr)
++            if eps is not None:
++                row.eps, row.eps_basis = eps, basis
++            row.source, row.updated_at = source, datetime.now(timezone.utc)
++            s.add(row)
++            n += 1
++        s.commit()
++    return n
++
++
++def quarters(symbol: str, limit: int = 12) -> List[Dict]:
++    with Session(engine) as s:
++        rows = s.exec(select(QuarterResult).where(QuarterResult.symbol == symbol.upper())
++                      .order_by(QuarterResult.period_end.desc()).limit(limit)).all()
++    return [r.model_dump(exclude={"id"}) for r in reversed(rows)]
++
++
++# ------------------------------------------------------------------ imports (files the user downloads from NSE)
++
++def _header_map(headers: List[str], wanted: Dict[str, Tuple[str, ...]]) -> Dict[str, int]:
++    norm = [re.sub(r"[^a-z0-9%]", "", h.lower()) for h in headers]
++    out = {}
++    for key, needles in wanted.items():
++        for i, h in enumerate(norm):
++            if all(n in h for n in needles[0].split("+")) and not any(x and x in h for x in needles[1:]):
++                out[key] = i
++                break
++    return out
++
++
++def _date_text(x: str) -> Optional[str]:
++    x = (x or "").strip()
++    for fmt in ("%d-%b-%Y", "%d-%m-%Y", "%Y-%m-%d", "%d/%m/%Y", "%d-%b-%Y %H:%M", "%d-%b-%Y %H:%M:%S"):
++        try:
++            return datetime.strptime(x, fmt).date().isoformat()
++        except ValueError:
++            continue
++    return x or None
++
++
++def import_insider_csv(text: str) -> Dict:
++    """The CSV NSE's website exports from Corporate filings > Insider trading (columns matched by name)."""
++    reader = csv.reader(io.StringIO(text.lstrip("﻿")))
++    head = next(reader, [])
++    m = _header_map(head, {
++        "symbol": ("symbol",), "company": ("company",), "person": ("nameoftheacquirer",),
++        "person_category": ("categoryofperson",), "instrument": ("typeofsecurity+acquired",),
++        "before_qty": ("noofsecurity+prior",), "before_pct": ("shareholding+prior",),
++        "qty": ("noofsecurities+acquired",), "value_inr": ("valueofsecurity+acquired",),
++        "txn_type": ("transactiontype",), "after_qty": ("noofsecurity+post",), "after_pct": ("post",  "prior", "type", "no"),
++        "trade_from": ("dateofallotment+from",), "trade_to": ("dateofallotment+to", "from"),
++        "intimated_on": ("tocompany",), "mode": ("modeofacquisition",), "exchange": ("exchange",),
++        "filed": ("broadcast",), "xbrl": ("xbrl",)})
++    if "symbol" not in m or "person" not in m:
++        raise ExchangeError("this does not look like NSE's insider-trading CSV (no SYMBOL / acquirer column)")
++    rows, filed_by_uid = [], {}
++    for raw in reader:
++        g = lambda k: raw[m[k]].strip() if k in m and m[k] < len(raw) else ""
++        if not g("symbol"):
++            continue
++        r = {"uid": _uid("csv", g("symbol"), g("person"), g("qty"), g("trade_from"), g("trade_to"), g("txn_type")),
++             "symbol": g("symbol").upper(), "company": g("company"), "person": g("person"),
++             "person_category": g("person_category"), "instrument": g("instrument"), "txn_type": g("txn_type"),
++             "mode": g("mode"), "qty": _num(g("qty")), "value_inr": _num(g("value_inr")),
++             "before_qty": _num(g("before_qty")), "before_pct": _num(g("before_pct")),
++             "after_qty": _num(g("after_qty")), "after_pct": _num(g("after_pct")),
++             "trade_from": _date_text(g("trade_from")), "trade_to": _date_text(g("trade_to")),
++             "intimated_on": _date_text(g("intimated_on")), "exchange": g("exchange"), "xbrl_url": g("xbrl")}
++        rows.append(r)
++        filed_by_uid[r["uid"]] = parse_nse_time(g("filed"))
++    new = 0
++    for r in rows:
++        new += store_insider([r], filed_by_uid.get(r["uid"]), source="import: NSE website CSV")
++    return {"rows": len(rows), "new": new}
++
++
++def import_announcements_csv(text: str) -> Dict:
++    """The CSV NSE's website exports from Corporate filings > Announcements."""
++    reader = csv.reader(io.StringIO(text.lstrip("﻿")))
++    head = next(reader, [])
++    m = _header_map(head, {"symbol": ("symbol",), "company": ("companyname",), "subject": ("subject",),
++                           "details": ("details",), "time": ("broadcastdate",), "link": ("attachment",)})
++    if "symbol" not in m or "subject" not in m:
++        raise ExchangeError("this does not look like NSE's announcements CSV (no SYMBOL / SUBJECT column)")
++    items = []
++    for raw in reader:
++        g = lambda k: raw[m[k]].strip() if k in m and m[k] < len(raw) else ""
++        if not g("symbol"):
++            continue
++        items.append({"uid": _uid("csv-ann", g("symbol"), g("subject"), g("time"), g("link")),
++                      "symbol": g("symbol").upper(), "company": g("company"), "category": "announcement",
++                      "subject": g("subject"), "details": g("details")[:4000], "link": g("link"),
++                      "published_at": parse_nse_time(g("time")), "published_raw": g("time"),
++                      "source": "import: NSE website CSV"})
++    return {"rows": len(items), "new": store_filings(items)}
++
++
++def import_quarters_csv(text: str) -> Dict:
++    """Quarterly results in StockGPT's template: symbol, period_end (YYYY-MM-DD), revenue_cr,
++    operating_profit_cr, net_profit_cr, eps [, ebitda_cr, source]. Imported numbers win over Yahoo's."""
++    rows = list(csv.DictReader(io.StringIO(text.lstrip("﻿"))))
++    if not rows or "symbol" not in rows[0] or "period_end" not in rows[0]:
++        raise ExchangeError("the quarters CSV needs columns symbol, period_end, revenue_cr, operating_profit_cr, "
++                            "net_profit_cr, eps")
++    by_sym: Dict[str, List[Dict]] = {}
++    for r in rows:
++        sym = (r.get("symbol") or "").strip().upper()
++        end = _date_text(r.get("period_end") or "")
++        if not sym or not end:
++            continue
++        by_sym.setdefault(sym, []).append({"date": end, "revenue": _num(r.get("revenue_cr")),
++                                           "operating_profit": _num(r.get("operating_profit_cr")),
++                                           "ebitda": _num(r.get("ebitda_cr")), "net_profit": _num(r.get("net_profit_cr")),
++                                           "eps": _num(r.get("eps"))})
++    n = 0
++    for sym, qs in by_sym.items():
++        src = "import: " + ((rows[0].get("source") or "results file").strip() or "results file")
++        n += store_quarters(sym, qs, None, source=src)
++    return {"rows": len(rows), "stored": n, "symbols": len(by_sym)}
++
++
++# ------------------------------------------------------------------ the collector
++
++class Collector:
++    """Polls NSE's RSS feeds and stores every new item; parses insider XBRLs into rows."""
++
++    def __init__(self):
++        self.status: Dict[str, Dict] = {k: {"last_run": None, "last_error": None, "newest_item": None, "stored": 0}
++                                        for k in FEEDS}
++        self._thread: Optional[threading.Thread] = None
++        self._stop = threading.Event()
++
++    def run_once(self) -> Dict[str, int]:
++        added = {}
++        for category, url in FEEDS.items():
++            st = self.status[category]
++            try:
++                items = parse_feed(http_get(url), category)
++                with Session(engine) as s:
++                    known = set(s.exec(select(ExchangeFiling.uid).where(
++                        ExchangeFiling.uid.in_([i["uid"] for i in items]))).all()) if items else set()
++                fresh = [i for i in items if i["uid"] not in known]
++                for i in fresh:
++                    self._enrich(i)
++                added[category] = store_filings(fresh)
++                st["stored"] += added[category]
++                newest = max((i["published_at"] for i in items if i["published_at"]), default=None)
++                st["newest_item"] = newest.isoformat() if newest else st["newest_item"]
++                st["last_error"] = None
++            except Exception as e:
++                st["last_error"] = str(e)[:300]
++                logger.warning("NSE %s feed: %s", category, e)
++            st["last_run"] = datetime.now(timezone.utc).isoformat()
++        return added
++
++    def _enrich(self, item: Dict) -> None:
++        link = item.get("link") or ""
++        is_xbrl = "/corporate/xbrl/" in link and link.lower().endswith(".xml")
++        if item["category"] == "insider" and is_xbrl:
++            try:
++                company, rows = parse_insider_xbrl(http_get(link), link)
++                item["symbol"] = company["symbol"] or None
++                store_insider(rows, item["published_at"])
++            except ExchangeError as e:
++                logger.warning("insider XBRL %s: %s", link, e)
++        elif is_xbrl:
++            try:
++                item["symbol"], _ = xbrl_symbol(http_get(link))
++            except ExchangeError:
++                pass
++        if not item.get("symbol"):
++            item["symbol"] = symbol_for_company(item.get("company") or "")
++
++    def _interval(self) -> int:
++        now = datetime.now(IST)
++        busy = now.weekday() < 5 and 7 <= now.hour < 23
++        return int(os.environ.get("EXCHANGE_POLL_SECONDS", "120")) if busy else 900
++
++    def _loop(self):
++        while not self._stop.is_set():
++            try:
++                self.run_once()
++            except Exception as e:                    # pragma: no cover - never let the thread die
++                logger.error("exchange collector: %s", e)
++            self._stop.wait(self._interval())
++
++    def start(self):
++        if self._thread and self._thread.is_alive():
++            return
++        self._thread = threading.Thread(target=self._loop, name="exchange-collector", daemon=True)
++        self._thread.start()
++
++
++collector = Collector()
++
++
++def background_enabled() -> bool:
++    return os.environ.get("DISABLE_EXCHANGE_FEED") != "1" and os.environ.get("DISABLE_NEWS_REFRESH") != "1"
+diff --git a/backend/fundamentals.py b/backend/fundamentals.py
+index 2daa9e9..f098a9d 100644
+--- a/backend/fundamentals.py
++++ b/backend/fundamentals.py
+@@ -361,6 +361,13 @@ def get_company(symbol: str, with_detail: bool = True) -> Dict:
+                     row = r
+             except Exception as e:
+                 logger.warning("Statements for %s unavailable: %s", sym, e)
++        if detail and detail.get("quarterly"):
++            try:                                   # keep every quarter: the history grows past Yahoo's window
++                import exchange_feed
++                shares = (row.market_cap_cr * 1e7 / row.price) if row.market_cap_cr and row.price else None
++                exchange_feed.store_quarters(sym, detail["quarterly"], shares)
++            except Exception as e:
++                logger.warning("Could not store quarters for %s: %s", sym, e)
+     return serialize(row, detail)
+ 
+ 
+diff --git a/backend/main.py b/backend/main.py
+index 5d4334b..3fbab45 100644
+--- a/backend/main.py
++++ b/backend/main.py
+@@ -5,7 +5,7 @@ from dotenv import load_dotenv
+ # Ensure environment variables are loaded immediately on backend start
+ load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
+ 
+-from fastapi import FastAPI, Depends, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
++from fastapi import Body, FastAPI, Depends, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+ import hmac
+ from fastapi.middleware.cors import CORSMiddleware
+ from fastapi.middleware.gzip import GZipMiddleware
+@@ -26,6 +26,7 @@ from routers.alerts import router as alerts_router
+ from routers.fno import router as fno_router
+ from routers.fundamentals import router as fundamentals_router
+ from routers.notifications import router as notifications_router
++from routers.exchange import router as exchange_router
+ from market_data import market_data
+ from streamer import stream_manager
+ from news_service import news_service
+@@ -142,6 +143,7 @@ app.include_router(alerts_router)
+ app.include_router(fno_router)
+ app.include_router(fundamentals_router)
+ app.include_router(notifications_router)
++app.include_router(exchange_router)
+ 
+ @app.on_event("startup")
+ def on_startup():
+@@ -196,6 +198,10 @@ def on_startup():
+     import fundamentals
+     if fundamentals.background_enabled() and os.environ.get("DISABLE_NEWS_REFRESH") != "1":
+         fundamentals.refresher.start()
++    # NSE filings, insider trades and results notices: poll NSE's public RSS feeds and keep every item
++    import exchange_feed
++    if exchange_feed.background_enabled():
++        exchange_feed.collector.start()
+     # Telegram bot (only when TELEGRAM_BOT_TOKEN is set): links chats to accounts for alert delivery
+     if os.environ.get("DISABLE_TELEGRAM") != "1":
+         import notify
+@@ -465,6 +471,42 @@ def trigger_earnings_sync():
+     except Exception as e:
+         raise HTTPException(status_code=500, detail=str(e))
+ 
++# ==================== NSE EXCHANGE DATA (admin) ====================
++
++@app.post("/api/admin/exchange/sync", dependencies=[Depends(require_admin)])
++def exchange_sync_now():
++    """Poll NSE's RSS feeds once, now."""
++    import exchange_feed
++    return {"added": exchange_feed.collector.run_once(), "status": exchange_feed.collector.status}
++
++
++def _import(kind: str, csv_text: str):
++    import exchange_feed
++    fn = {"insider": exchange_feed.import_insider_csv, "announcements": exchange_feed.import_announcements_csv,
++          "quarters": exchange_feed.import_quarters_csv}[kind]
++    try:
++        return fn(csv_text)
++    except exchange_feed.ExchangeError as e:
++        raise HTTPException(status_code=400, detail=str(e))
++
++
++@app.post("/api/admin/import/insider", dependencies=[Depends(require_admin)])
++def import_insider(csv_text: str = Body(..., media_type="text/csv")):
++    """The CSV from NSE's website: Corporate filings > Insider trading > Download (.csv)."""
++    return _import("insider", csv_text)
++
++
++@app.post("/api/admin/import/announcements", dependencies=[Depends(require_admin)])
++def import_announcements(csv_text: str = Body(..., media_type="text/csv")):
++    """The CSV from NSE's website: Corporate filings > Announcements > Download (.csv)."""
++    return _import("announcements", csv_text)
++
++
++@app.post("/api/admin/import/quarters", dependencies=[Depends(require_admin)])
++def import_quarters(csv_text: str = Body(..., media_type="text/csv")):
++    """Quarterly results: symbol, period_end, revenue_cr, operating_profit_cr, net_profit_cr, eps."""
++    return _import("quarters", csv_text)
++
+ @app.websocket("/ws/market-data")
+ async def websocket_market_data(websocket: WebSocket):
+     """Live bidirectional WebSocket for tick-by-tick streaming"""
+diff --git a/backend/models.py b/backend/models.py
+index f1a2bfa..203ec1a 100644
+--- a/backend/models.py
++++ b/backend/models.py
+@@ -650,6 +650,70 @@ class NewsFetchLog(SQLModel, table=True):
+ # -------------------------------------------------------------
+ # DATABASE ENGINE
+ # -------------------------------------------------------------
++class ExchangeFiling(SQLModel, table=True):
++    """Every NSE corporate filing the collector has seen (announcements, corporate actions, results notices,
++    insider disclosures), kept so a company's filing history grows past NSE's short RSS window."""
++    __tablename__ = "exchange_filing"
++    id: Optional[int] = Field(default=None, primary_key=True)
++    uid: str = Field(index=True, unique=True)          # sha1 of feed + link + title + pubDate
++    symbol: Optional[str] = Field(default=None, index=True)
++    company: str = Field(default="")
++    category: str = Field(default="announcement", index=True)   # announcement, corporate_action, results, insider
++    subject: str = Field(default="")
++    details: str = Field(default="")
++    published_at: Optional[datetime] = Field(default=None, index=True)   # UTC
++    published_raw: str = Field(default="")
++    link: str = Field(default="")
++    source: str = Field(default="NSE RSS")
++    fetched_at: datetime = Field(default_factory=get_utc_now)
++
++
++class InsiderTrade(SQLModel, table=True):
++    """One transaction from an NSE insider-trading disclosure (SEBI PIT regulation 7(2)), parsed from its XBRL."""
++    __tablename__ = "insider_trade"
++    id: Optional[int] = Field(default=None, primary_key=True)
++    uid: str = Field(index=True, unique=True)          # xbrl link + context, or an import row hash
++    symbol: str = Field(index=True)
++    company: str = Field(default="")
++    person: str = Field(default="")
++    person_category: str = Field(default="")
++    instrument: str = Field(default="")
++    txn_type: str = Field(default="")                   # Buy, Sell, Pledge, Revoke, Invoke ...
++    mode: str = Field(default="")                       # Market Purchase, ESOP, Off Market ...
++    qty: Optional[float] = Field(default=None)
++    value_inr: Optional[float] = Field(default=None)
++    before_qty: Optional[float] = Field(default=None)
++    before_pct: Optional[float] = Field(default=None)
++    after_qty: Optional[float] = Field(default=None)
++    after_pct: Optional[float] = Field(default=None)
++    trade_from: Optional[str] = Field(default=None)
++    trade_to: Optional[str] = Field(default=None)
++    intimated_on: Optional[str] = Field(default=None)
++    exchange: str = Field(default="")
++    filed_at: Optional[datetime] = Field(default=None, index=True)       # UTC
++    xbrl_url: str = Field(default="")
++    source: str = Field(default="NSE XBRL")
++    fetched_at: datetime = Field(default_factory=get_utc_now)
++
++
++class QuarterResult(SQLModel, table=True):
++    """Quarterly results kept forever: every quarter Yahoo returns is stored, so the history grows past Yahoo's
++    ~5 quarters, and quarters imported from a results file (NSE/BSE download, Screener export) fill the past."""
++    __tablename__ = "quarter_result"
++    __table_args__ = (UniqueConstraint("symbol", "period_end", name="uq_quarter_sym_period"),)
++    id: Optional[int] = Field(default=None, primary_key=True)
++    symbol: str = Field(index=True)
++    period_end: str = Field(index=True)                 # YYYY-MM-DD
++    revenue_cr: Optional[float] = Field(default=None)
++    operating_profit_cr: Optional[float] = Field(default=None)
++    ebitda_cr: Optional[float] = Field(default=None)
++    net_profit_cr: Optional[float] = Field(default=None)
++    eps: Optional[float] = Field(default=None)
++    eps_basis: str = Field(default="")                  # reported, or approx (net profit / shares outstanding)
++    source: str = Field(default="Yahoo Finance")
++    updated_at: datetime = Field(default_factory=get_utc_now)
++
++
+ # Production MUST set DATABASE_URL to a persistent Postgres database (e.g. Neon / Supabase / Render Postgres).
+ # Render's free web-service disk is wiped on every restart/redeploy, which previously deleted all users & trades.
+ # Without DATABASE_URL we fall back to a local SQLite file for development.
+diff --git a/backend/routers/exchange.py b/backend/routers/exchange.py
+new file mode 100644
+index 0000000..db878ef
+--- /dev/null
++++ b/backend/routers/exchange.py
+@@ -0,0 +1,124 @@
++"""NSE exchange data: stored filings, insider trades, quarterly results, price bands, ticks."""
++from datetime import datetime, timedelta, timezone
++from typing import Optional
++
++from fastapi import APIRouter, HTTPException, Query
++from sqlmodel import Session, select
++
++import exchange_feed as xf
++from models import ExchangeFiling, InsiderTrade, engine
++
++router = APIRouter()
++
++
++def _filing(f: ExchangeFiling) -> dict:
++    d = f.model_dump(exclude={"id", "uid"})
++    for k in ("published_at", "fetched_at"):
++        if d.get(k):
++            d[k] = d[k].replace(tzinfo=d[k].tzinfo or timezone.utc).isoformat()
++    return d
++
++
++def _since(days: int) -> datetime:
++    return datetime.now(timezone.utc) - timedelta(days=days)
++
++
++@router.get("/api/filings/latest")
++def latest_filings(limit: int = Query(50, ge=1, le=500), category: Optional[str] = None):
++    with Session(engine) as s:
++        q = select(ExchangeFiling)
++        if category:
++            q = q.where(ExchangeFiling.category == category)
++        rows = s.exec(q.order_by(ExchangeFiling.published_at.desc()).limit(limit)).all()
++    return {"filings": [_filing(r) for r in rows], "source": "NSE RSS feeds, stored by StockGPT"}
++
++
++@router.get("/api/filings/{symbol}")
++def company_filings(symbol: str, days: int = Query(365, ge=1, le=3650), category: Optional[str] = None,
++                    limit: int = Query(200, ge=1, le=1000)):
++    sym = symbol.upper().replace(".NS", "")
++    with Session(engine) as s:
++        q = select(ExchangeFiling).where(ExchangeFiling.symbol == sym, ExchangeFiling.published_at >= _since(days))
++        if category:
++            q = q.where(ExchangeFiling.category == category)
++        rows = s.exec(q.order_by(ExchangeFiling.published_at.desc()).limit(limit)).all()
++        first = s.exec(select(ExchangeFiling.fetched_at).order_by(ExchangeFiling.fetched_at).limit(1)).first()
++    return {"symbol": sym, "filings": [_filing(r) for r in rows],
++            "collecting_since": first.isoformat() if first else None,
++            "note": "Filings stored since the collector started, plus any imported from NSE's website."}
++
++
++@router.get("/api/insider/latest")
++def insider_latest(days: int = Query(30, ge=1, le=3650), symbol: Optional[str] = None, promoters: bool = False,
++                   limit: int = Query(200, ge=1, le=2000)):
++    with Session(engine) as s:
++        q = select(InsiderTrade).where((InsiderTrade.filed_at >= _since(days)) | (InsiderTrade.filed_at.is_(None)))
++        if symbol:
++            q = q.where(InsiderTrade.symbol == symbol.upper().replace(".NS", ""))
++        rows = s.exec(q.order_by(InsiderTrade.filed_at.desc()).limit(limit)).all()
++    out = []
++    for r in rows:
++        if promoters and not xf.PROMOTER_RE.search(r.person_category or ""):
++            continue
++        d = r.model_dump(exclude={"id", "uid"})
++        for k in ("filed_at", "fetched_at"):
++            if d.get(k):
++                d[k] = d[k].replace(tzinfo=d[k].tzinfo or timezone.utc).isoformat()
++        out.append(d)
++    newest = xf.collector.status["insider"].get("newest_item")
++    return {"trades": out, "feed_newest_item": newest,
++            "source": "NSE insider-trading XBRL filings (SEBI PIT reg. 7(2)), stored by StockGPT"}
++
++
++@router.get("/api/market/band/{symbol}")
++def price_band(symbol: str):
++    try:
++        return xf.band_info(symbol)
++    except xf.ExchangeError as e:
++        raise HTTPException(status_code=404, detail=str(e))
++
++
++@router.get("/api/market/tick/{symbol}")
++def tick_size(symbol: str, month: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}$")):
++    try:
++        return xf.tick_info(symbol, month)
++    except xf.ExchangeError as e:
++        raise HTTPException(status_code=404, detail=str(e))
++
++
++@router.get("/api/market/bhavcopy/{symbol}")
++def official_daily(symbol: str, date: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$")):
++    from datetime import date as _date
++    sym = symbol.upper().replace(".NS", "")
++    if date:
++        data, day = xf.bhavcopy(_date.fromisoformat(date)), _date.fromisoformat(date)
++    else:
++        day, data = xf.latest_bhavcopy()
++    if not data or sym not in data:
++        raise HTTPException(status_code=404, detail=f"no official bhavcopy row for {sym}")
++    return {"symbol": sym, "date": day.isoformat(), **data[sym], "source": "NSE bhavcopy (sec_bhavdata_full)"}
++
++
++@router.get("/api/fundamentals/{symbol}/quarters")
++def stored_quarters(symbol: str, limit: int = Query(12, ge=1, le=60)):
++    sym = symbol.upper().replace(".NS", "")
++    rows = xf.quarters(sym, limit)
++    if len(rows) < 8:
++        try:                                   # a fresh look at Yahoo stores whatever quarters it has now
++            import fundamentals as fd
++            fd.get_company(sym, with_detail=True)
++            rows = xf.quarters(sym, limit)
++        except Exception:
++            pass
++    return {"symbol": sym, "quarters": rows,
++            "note": "Every quarter seen is kept; imported results-file numbers win over Yahoo's. EPS marked "
++                    "approx is net profit / today's shares outstanding."}
++
++
++@router.get("/api/exchange/status")
++def collector_status():
++    with Session(engine) as s:
++        n_f = len(s.exec(select(ExchangeFiling.id)).all())
++        n_i = len(s.exec(select(InsiderTrade.id)).all())
++    return {"feeds": xf.collector.status, "stored_filings": n_f, "stored_insider_trades": n_i,
++            "poll_seconds": xf.collector._interval()}
+diff --git a/backend/test_exchange_feed.py b/backend/test_exchange_feed.py
+new file mode 100644
+index 0000000..c431cec
+--- /dev/null
++++ b/backend/test_exchange_feed.py
+@@ -0,0 +1,202 @@
++"""NSE exchange data: feed/XBRL/CSV parsing, bands, ticks, storage, endpoints (offline).
++Run in its OWN process: python -m unittest test_exchange_feed"""
++import os
++import sys
++import tempfile
++import unittest
++from datetime import date
++
++if "models" in sys.modules:
++    raise unittest.SkipTest("Run test_exchange_feed in a separate process")
++
++_TMP = tempfile.mkdtemp()
++os.environ["DATABASE_URL"] = f"sqlite:///{os.path.join(_TMP, 'xf.db')}".replace("\\", "/")
++os.environ["DISABLE_NEWS_REFRESH"] = os.environ["DISABLE_ALERTS"] = os.environ["DISABLE_BROKER"] = "1"
++os.environ["DISABLE_FUNDAMENTALS"] = os.environ["DISABLE_EXCHANGE_FEED"] = os.environ["DISABLE_TELEGRAM"] = "1"
++os.environ.setdefault("SECRET_KEY", "test-secret")
++os.environ["ADMIN_TOKEN"] = "adm"
++
++from fastapi import HTTPException  # noqa: E402
++
++import exchange_feed as xf  # noqa: E402
++import main  # noqa: E402
++from routers import exchange as rx  # noqa: E402
++from models import create_db_and_tables  # noqa: E402
++
++ANN = b"""<?xml version="1.0"?><rss><channel>
++<item><title>Crystal Crop Protection Limited</title>
++<link>https://nsearchives.nseindia.in/corporate/xbrl/REG30_PARA_B_27746_WebXMLFile_20261212_010436432.xml</link>
++<description>CRYSTAL CROP PROTECTION LIMITED has informed the Exchange about Agreements (Sub-para 5-Para B) |SUBJECT: Agreements (Sub-para 5-Para B)</description>
++<pubDate>12-Dec-2026 01:04:37</pubDate></item></channel></rss>"""
++
++CA = b"""<rss><channel><item><title>Bosch Limited - Ex-Date: 23-Dec-2026
++</title><link>https://www.nseindia.com/companies-listing/corporate-filings-actions</link>
++<description>SERIES:EQ |PURPOSE:FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RS 2/- PER SHARE |FACE VALUE:10</description>
++<pubDate>11-Dec-2026 06:12:08</pubDate></item></channel></rss>"""
++
++INS_FEED = b"""<rss><channel><item><title>HCL Technologies Limited</title>
++<link>https://nsearchives.nseindia.com/corporate/xbrl/IT_1_2_30042026072326_WEB.xml</link>
++<description>TYPE OF SECURITY : Equity Shares</description><pubDate>30-Apr-2026 19:23</pubDate></item></channel></rss>"""
++
++INS_XBRL = b"""<xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance" xmlns:in-capmkt="x">
++<in-capmkt:NSESymbol contextRef="OneI">HCLTECH</in-capmkt:NSESymbol>
++<in-capmkt:NameOfTheCompany contextRef="OneI">HCL Technologies Limited</in-capmkt:NameOfTheCompany>
++<in-capmkt:NameOfThePerson contextRef="ChangeInHoldingOfSecurities001I">Vama Sundari Investments</in-capmkt:NameOfThePerson>
++<in-capmkt:CategoryOfPerson contextRef="ChangeInHoldingOfSecurities001I">Promoters</in-capmkt:CategoryOfPerson>
++<in-capmkt:SecuritiesAcquiredOrDisposedNumberOfSecurity contextRef="ChangeInHoldingOfSecurities001I">101056</in-capmkt:SecuritiesAcquiredOrDisposedNumberOfSecurity>
++<in-capmkt:SecuritiesAcquiredOrDisposedValueOfSecurity contextRef="ChangeInHoldingOfSecurities001I">122655032</in-capmkt:SecuritiesAcquiredOrDisposedValueOfSecurity>
++<in-capmkt:SecuritiesAcquiredOrDisposedTransactionType contextRef="ChangeInHoldingOfSecurities001I">Buy</in-capmkt:SecuritiesAcquiredOrDisposedTransactionType>
++<in-capmkt:ModeOfAcquisitionOrDisposal contextRef="ChangeInHoldingOfSecurities001I">Market Purchase</in-capmkt:ModeOfAcquisitionOrDisposal>
++<in-capmkt:SecuritiesHeldPostAcquistionOrDisposalPercentageOfShareholding contextRef="ChangeInHoldingOfSecurities001I">44.21</in-capmkt:SecuritiesHeldPostAcquistionOrDisposalPercentageOfShareholding>
++<in-capmkt:NameOfThePerson contextRef="ChangeInHoldingOfSecurities002I">HCL Stock Options Trust</in-capmkt:NameOfThePerson>
++<in-capmkt:CategoryOfPerson contextRef="ChangeInHoldingOfSecurities002I">Other</in-capmkt:CategoryOfPerson>
++<in-capmkt:SecuritiesAcquiredOrDisposedNumberOfSecurity contextRef="ChangeInHoldingOfSecurities002I">70395</in-capmkt:SecuritiesAcquiredOrDisposedNumberOfSecurity>
++<in-capmkt:SecuritiesAcquiredOrDisposedTransactionType contextRef="ChangeInHoldingOfSecurities002I">Sell</in-capmkt:SecuritiesAcquiredOrDisposedTransactionType>
++</xbrli:xbrl>"""
++
++SEC_LIST = "Symbol,Series,Security Name,Band,Remarks\nNAZARA,EQ,NAZARA TECH,20,-\nRELIANCE,EQ,RELIANCE,No Band,-\nTINY,BE,TINY LTD,5,GSM STAGE - I\n"
++BHAV = ("SYMBOL, SERIES, DATE1, PREV_CLOSE, OPEN_PRICE, HIGH_PRICE, LOW_PRICE, LAST_PRICE, CLOSE_PRICE, AVG_PRICE, "
++        "TTL_TRD_QNTY, TURNOVER_LACS, NO_OF_TRADES, DELIV_QTY, DELIV_PER\n"
++        "RELIANCE, EQ, 11-Dec-2026, 1278.80, 1274.00, 1291.00, 1269.00, 1284.70, 1284.70, 1282.82, 13572546, 1, 1, 1, 48.80\n"
++        "NAZARA, EQ, 11-Dec-2026, 300.00, 300, 310, 299, 305.15, 305.15, 305, 100, 1, 1, 1, 40\n"
++        "TINY, BE, 11-Dec-2026, 20.00, 20, 21, 19, 20.50, 20.50, 20, 100, 1, 1, 1, 90\n")
++BHAV_NOV = BHAV.replace("11-Dec-2026", "30-Nov-2026").replace("1284.70, 1284.70", "1383.40, 1383.40")
++
++
++class FakeNet:
++    def __init__(self, routes):
++        self.routes, self.calls = routes, []
++
++    def __call__(self, url, timeout=25.0):
++        self.calls.append(url)
++        for key, body in self.routes.items():
++            if key in url:
++                return body if isinstance(body, bytes) else body.encode()
++        raise xf.ExchangeError("HTTP 404 for " + url)
++
++
++class ParseTests(unittest.TestCase):
++    def test_announcement_feed(self):
++        items = xf.parse_feed(ANN, "announcement")
++        self.assertEqual(len(items), 1)
++        self.assertEqual(items[0]["subject"], "Agreements (Sub-para 5-Para B)")
++        self.assertEqual(items[0]["published_at"].isoformat(), "2026-12-11T19:34:37+00:00")   # 01:04:37 IST
++
++    def test_corporate_action(self):
++        i = xf.parse_feed(CA, "corporate_action")[0]
++        self.assertEqual(i["company"], "Bosch Limited")
++        self.assertIn("FACE VALUE SPLIT", i["subject"])
++        self.assertIn("ex-date 23-Dec-2026", i["subject"])
++
++    def test_insider_xbrl(self):
++        co, rows = xf.parse_insider_xbrl(INS_XBRL, "u")
++        self.assertEqual(co["symbol"], "HCLTECH")
++        self.assertEqual(len(rows), 2)
++        self.assertEqual(rows[0]["qty"], 101056.0)
++        self.assertEqual(rows[0]["value_inr"], 122655032.0)
++        self.assertEqual(rows[0]["person_category"], "Promoters")
++        self.assertEqual(rows[1]["txn_type"], "Sell")
++
++    def test_ticks(self):
++        cases = {249.99: 0.01, 250: 0.05, 1000: 0.05, 1000.01: 0.10, 5000: 0.10, 5000.5: 0.50,
++                 10000: 0.50, 10001: 1.00, 20000: 1.00, 20001: 5.00}
++        for price, tick in cases.items():
++            self.assertEqual(xf.tick_for_price(price), tick, price)
++
++    def test_circuit_limits(self):
++        self.assertEqual(xf.circuit_limits(305.15, 20, 0.05), (366.15, 244.15))
++        self.assertEqual(xf.circuit_limits(20.0, 5, 0.01), (21.0, 19.0))
++
++    def test_sec_list_and_bhav(self):
++        sl = xf.parse_sec_list(SEC_LIST)
++        self.assertIsNone(sl["RELIANCE"]["band"])
++        self.assertEqual(sl["NAZARA"]["band"], 20.0)
++        self.assertEqual(sl["TINY"]["remark"], "GSM STAGE - I")
++        bh = xf.parse_bhavcopy(BHAV)
++        self.assertEqual(bh["RELIANCE"]["close"], 1284.7)
++        self.assertEqual(bh["RELIANCE"]["prev_close"], 1278.8)
++
++
++class StoreTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        create_db_and_tables()
++
++    def setUp(self):
++        xf._daily_cache.clear()
++        self.net = FakeNet({"Online_announcements": ANN, "Corporate_action": CA, "Financial_Results": b"<rss/>",
++                            "Insider_Trading": INS_FEED, "IT_1_2": INS_XBRL,
++                            "REG30": b'<x><a:NSESymbol xmlns:a="y" contextRef="c">CRYSTAL</a:NSESymbol></x>',
++                            "sec_list": SEC_LIST, "sec_bhavdata_full_11122026": BHAV,
++                            "sec_bhavdata_full_30112026": BHAV_NOV})
++        xf.http_get = self.net
++
++    def test_collector_stores_once(self):
++        added = xf.collector.run_once()
++        self.assertEqual(added["announcement"], 1)
++        self.assertEqual(added["insider"], 1)
++        again = xf.collector.run_once()
++        self.assertEqual(sum(again.values()), 0)
++        r = rx.company_filings("CRYSTAL", days=3650, category=None, limit=200)
++        self.assertEqual(len(r["filings"]), 1)
++        ins = rx.insider_latest(days=3650, symbol="HCLTECH", promoters=True, limit=200)["trades"]
++        self.assertEqual([t["person"] for t in ins], ["Vama Sundari Investments"])
++
++    def test_band_and_tick_endpoints(self):
++        orig = xf.latest_bhavcopy
++        xf.latest_bhavcopy = lambda before=None, back=10: orig(before=before or date(2026, 12, 12), back=back)
++        try:
++            b = rx.price_band("NAZARA")
++            self.assertEqual((b["band_pct"], b["upper"], b["lower"]), (20.0, 366.15, 244.15))
++            r = rx.price_band("RELIANCE")
++            self.assertIsNone(r["upper"])
++            self.assertIn("F&O", r["note"])
++            t = rx.tick_size("RELIANCE", month="2026-12")
++            self.assertEqual((t["tick"], t["ref_close"], t["ref_date"]), (0.1, 1383.4, "2026-11-30"))
++        finally:
++            xf.latest_bhavcopy = orig
++
++    def test_quarters_store_and_import_wins(self):
++        xf.store_quarters("TESTQ", [{"date": "2026-06-30", "revenue": 100.0, "net_profit": 10.0, "eps": None}],
++                          shares_outstanding=1e7)
++        q = xf.quarters("TESTQ")
++        self.assertEqual(q[0]["eps"], 10.0)
++        self.assertTrue(q[0]["eps_basis"].startswith("approx"))
++        csv_text = ("symbol,period_end,revenue_cr,operating_profit_cr,net_profit_cr,eps,source\n"
++                    "TESTQ,2026-06-30,101,20,11,10.9,NSE results filing\nTESTQ,2025-06-30,90,18,9,9.0,NSE results filing\n")
++        r = main.import_quarters(csv_text)
++        self.assertEqual(r["symbols"], 1)
++        xf.store_quarters("TESTQ", [{"date": "2026-06-30", "revenue": 100.0, "net_profit": 10.0, "eps": None}], 1e7)
++        q = xf.quarters("TESTQ")
++        self.assertEqual([x["period_end"] for x in q], ["2025-06-30", "2026-06-30"])
++        self.assertEqual((q[1]["eps"], q[1]["eps_basis"]), (10.9, "reported"))
++
++    def test_admin_needs_token(self):
++        with self.assertRaises(HTTPException) as cm:
++            main.require_admin(None)
++        self.assertEqual(cm.exception.status_code, 403)
++        with self.assertRaises(HTTPException):
++            main.require_admin("wrong")
++        main.require_admin("adm")
++
++    def test_import_insider_csv(self):
++        csv_text = ('"SYMBOL","COMPANY","REGULATION","NAME OF THE ACQUIRER/DISPOSER","CATEGORY OF PERSON",'
++                    '"TYPE OF SECURITY (PRIOR)","NO. OF SECURITY (PRIOR)","% SHAREHOLDING (PRIOR)",'
++                    '"TYPE OF SECURITY (ACQUIRED/DISPLOSED)","NO. OF SECURITIES (ACQUIRED/DISPLOSED)",'
++                    '"VALUE OF SECURITY (ACQUIRED/DISPLOSED)","ACQUISITION/DISPOSAL TRANSACTION TYPE",'
++                    '"TYPE OF SECURITY (POST)","NO. OF SECURITY (POST)","% POST","DATE OF ALLOTMENT/ACQUISITION FROM",'
++                    '"DATE OF ALLOTMENT/ACQUISITION TO","DATE OF INITMATION TO COMPANY","MODE OF ACQUISITION",'
++                    '"EXCHANGE","BROADCASTE DATE AND TIME","XBRL"\n'
++                    '"TITAN","Titan Company","7(2)","A Person","Promoter Group","Equity Shares","1000","0.01",'
++                    '"Equity Shares","500","2000000","Buy","Equity Shares","1500","0.02","05-Dec-2026","05-Dec-2026",'
++                    '"08-Dec-2026","Market Purchase","NSE","09-Dec-2026 18:00","-"\n')
++        r = xf.import_insider_csv(csv_text)
++        self.assertEqual(r, {"rows": 1, "new": 1})
++        t = rx.insider_latest(days=3650, symbol="TITAN", promoters=False, limit=200)["trades"][0]
++        self.assertEqual((t["qty"], t["value_inr"], t["txn_type"], t["after_pct"], t["trade_to"]),
++                         (500.0, 2000000.0, "Buy", 0.02, "2026-12-05"))
++        self.assertEqual(t["intimated_on"], "2026-12-08")
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.51.0.windows.1
+

@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+trader-in/
+trader/
+.env
+.mcp.json
+*.local.json

@@ -1,0 +1,94 @@
+# NSE Day Trader Skills
+
+**11 Claude Code skills for day trading Indian stocks on the NSE**: the US day-trader skill pack, ported to Indian markets and extended.
+They cover IST hours and NSE holidays, prices in ₹, NSE's price-based tick sizes, circuit limits and GSM surveillance, and Indian brokerage, STT, stamp duty and GST.
+They also add SEBI insider-trading disclosures and a paper broker (StockGPT) that trades NSE stocks with MIS brackets.
+
+> **Education and tooling, not financial advice.** Paper trading by default. Most people who day trade lose money, and these tools do not change that.
+> Nothing in this pack places an order unless three things hold: the risk check passed that exact order, you typed an explicit yes for it, and you clicked **Allow once** on Claude's own permission card.
+
+---
+
+## The 11 skills
+
+| # | Skill | Replaces (US) | What it does |
+|---|---|---|---|
+| 1 | [`india-scanner`](skills/india-scanner/SKILL.md) | trader-scanner | Builds the NSE universe from NSE's `EQUITY_L.csv` (2,428 EQ stocks), runs daily setups and 9:15–9:30 opening-range breakouts; `--index nifty50/nifty200/...` |
+| 2 | [`india-news`](skills/india-news/SKILL.md) | trader-news | StockGPT news finder + NSE corporate announcements + stored NSE filings + Yahoo, new-only, tagged, `!` on filings that move stocks |
+| 3 | [`india-analyst`](skills/india-analyst/SKILL.md) | trader-analyst | Quarterly results in ₹ crore by Indian fiscal quarter (Q2 FY27…), YoY, margins, TTM, EPS, next results date |
+| 4 | [`india-insider`](skills/india-insider/SKILL.md) | trader-pelosi | SEBI PIT insider trades (promoters, directors, KMP) from NSE's XBRL filings, with exact ₹ amounts, holding before/after, filing lag |
+| 5 | [`india-entry`](skills/india-entry/SKILL.md) | trader-entry | Times the entry: first 5-minute bar to close above the opening range, checked against StockGPT's quote and NSE's official day range |
+| 6 | [`india-exit`](skills/india-exit/SKILL.md) | trader-exit | Stop and target before the entry, on NSE's monthly tick grid, flat by 15:10 IST (before the 15:20 MIS square-off) |
+| 7 | [`india-timemachine`](skills/india-timemachine/SKILL.md) | trader-timemachine | 10,000 replays from the stock's own 75-bar sessions plus history; `calibrate` tests whether its odds come true |
+| 8 | [`india-budget`](skills/india-budget/SKILL.md) | trader-budget | Sizes the trade so loss at the stop **plus round-trip Indian charges** fits your ₹ max loss |
+| 9 | [`india-risk`](skills/india-risk/SKILL.md) | trader-risk | PASS/BLOCK gate: stop, ₹ limits with charges, IST window, NSE holidays, tick grid, circuit limits, GSM, T2T series |
+| 10 | [`india-alerts`](skills/india-alerts/SKILL.md) | trader-alerts | NSE clock and holidays, stop/target/flat-by alerts, quotes from Yahoo or StockGPT |
+| 11 | [`india-broker`](skills/india-broker/SKILL.md) | trader-broker | Order tickets for the StockGPT paper broker (MIS/CNC, SL-M + target brackets), word-for-word yes, MCP server included |
+
+Plus [`india-common`](skills/india-common/): the build (`port.py`, `extras.py`, `snippets/`) that generates most of the scripts from the US pack.
+
+**A day's flow:**
+`/india-scanner` → `/india-news` → `/india-entry` → `/india-exit` → `/india-timemachine` → `/india-budget` → `/india-risk` → `/india-broker` (your yes) → `/india-alerts`.
+`/india-analyst` and `/india-insider` can run at any time.
+
+## Documentation
+
+| Doc | What's in it |
+|---|---|
+| [docs/SETUP.md](docs/SETUP.md) | Install, your ₹ limits step by step, connecting StockGPT, permissions |
+| [docs/COMPARISON.md](docs/COMPARISON.md) | Every skill: what changed against the US original, and what was improved |
+| [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md) | Where each skill gets its data, how fresh it is, and what is not used and why |
+| [docs/VALIDATION.md](docs/VALIDATION.md) | What was tested and the numbers: full-market scan, replays, charges, Nifty 50 calibration |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How the port works, the `trader-in/` files, how to rebuild |
+| [docs/LIMITATIONS.md](docs/LIMITATIONS.md) | What is not done yet, plainly |
+| [CHANGELOG.md](CHANGELOG.md) | Version history |
+| [stockgpt-backend/](stockgpt-backend/) | The StockGPT backend patch that stores NSE filings, insider trades, quarters, bands and ticks |
+
+## Quick start
+
+```powershell
+git clone https://github.com/jugalshahh/nse-day-trader-skills.git
+Copy-Item -Recurse nse-day-trader-skills\skills\india-* $HOME\.claude\skills\
+```
+
+Then, in Claude Code, from your project folder:
+
+```
+/india-scanner universe
+/india-scanner daily --index nifty200
+```
+
+Python 3 standard library only, no `pip install`. On Windows, run the scripts with `py -3`.
+The skills read and write a `trader-in/` folder in your project; see [docs/SETUP.md](docs/SETUP.md).
+
+## Highlights
+
+- **Correct for NSE:**
+  - **Ticks:** the step depends on the price (₹0.01 / 0.05 / 0.10 / 0.50 / 1 / 5, circular NSE/CMTR/67133). It is set monthly from the official close on the last trading day of the previous month.
+  - **Circuits:** bands from NSE's own files.
+  - **Surveillance:** GSM-staged and trade-for-trade stocks are blocked.
+  - **Hours:** 75 five-minute bars a session, 9:15–15:30 IST.
+- **Costs included:** brokerage, STT, NSE transaction fee, SEBI fee, stamp duty and GST, using StockGPT's own formula.
+  - On a ₹70,000 MIS round trip that is about ₹72, and it comes out of your max loss before shares are counted. The US pack ignores costs.
+- **Second opinions on data:**
+  - Entry signals are checked against NSE's official day high and low (the bhavcopy) and against the broker's quote.
+  - Ticks and circuit limits use NSE's official close, not Yahoo's.
+- **Honest numbers:** the time machine has a walk-forward `calibrate` test. On 1,149 Nifty 50 breakouts its forecasts beat the plain past hit rate by about 6% (Brier score). It also showed that its "toward the target" calls are unreliable. See [VALIDATION](docs/VALIDATION.md).
+- **No scraping around protection:** only NSE's public archive files (`nsearchives.nseindia.com`), read with an honest User-Agent. Pages that need a browser session (NSE's `/api`, BSE's API) are not touched; for those, you download the CSV in your browser and import it.
+
+## Safety model
+
+- **Paper by default:** `"paper": true`. Going live is your decision, in your own config.
+- **Three gates for every order:** the risk check PASS (matched by fingerprint), your explicit yes (recorded word for word), and **Allow once** on Claude's card.
+- **Order tools stay on "Needs approval":** keep `stockgpt_place_order` and `stockgpt_cancel_order` set that way, never "Always allow".
+- **Off by default:** F&O, MIS leverage, short selling.
+- **Logins never go in the chat:** they live in environment variables you set in your own terminal.
+- **Never prints a P&L** or a projection.
+
+## Credits
+
+Ported from the US **day-trader skill pack** for Claude Code (the `trader-*` skills: scanner, news, analyst, pelosi, entry, exit, timemachine, budget, risk, alerts, broker).
+The trading logic, contracts and safety model come from that pack. This repository adapts it to the NSE and adds the India-specific pieces listed in [docs/COMPARISON.md](docs/COMPARISON.md).
+
+Paper broker: [StockGPT](https://stock-gpt-six.vercel.app/).
+Data: NSE public archives, Yahoo Finance (free and unofficial), and StockGPT's API.

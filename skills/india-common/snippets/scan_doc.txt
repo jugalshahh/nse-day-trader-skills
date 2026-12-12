@@ -1,0 +1,22 @@
+"""Chart Scanner for india-scanner: scan NSE charts for setups. Standard library only.
+
+    py -3 scan.py universe                          # NSE's EQUITY_L.csv -> trader-in/universe.txt
+    py -3 scan.py daily                             # before the open: daily setups -> trader-in/watchlist.json
+    py -3 scan.py daily --index nifty200            # only the Nifty 200 (liquid, easier to trade)
+    py -3 scan.py daily --symbols RELIANCE,TCS,M&M  # or --watchlist FILE, or --limit 200
+    py -3 scan.py orb --index nifty50               # after 9:35 IST: opening-range breakouts so far
+    py -3 scan.py orb --at 10:15 --or-minutes 15    # cut the clock at 10:15 IST
+    py -3 scan.py orb --now "2026-12-11 10:00" --symbols RELIANCE,M&M
+
+universe  Downloads NSE's list of listed equities
+          (nsearchives.nseindia.com/content/equities/EQUITY_L.csv) and keeps
+          the EQ series (--series EQ,BE adds trade-for-trade).
+
+--index   nifty50, nifty100, nifty200, nifty500, niftymidcap150, niftybank:
+          the index's current constituents from NSE's own index files
+          (nsearchives.nseindia.com/content/indices/ind_<name>list.csv),
+          cached for the day in trader-in/index_<name>.txt.
+
+daily     Pre-market scan of daily CLOSES (Yahoo spark: 20 symbols a request,
+          3 months of 1-day bars, closes only). Liquidity from the spark meta:
+          price >= --min-price (Rs 50) and volume >= --min-volume (200,000).

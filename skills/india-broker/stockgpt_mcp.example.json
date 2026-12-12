@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "stockgpt-in": {
+      "command": "py",
+      "args": ["-3", "C:/Users/YOU/.claude/skills/india-broker/stockgpt_mcp.py"],
+      "env": {
+        "STOCKGPT_URL": "https://jns-qwerty567-stockgpt-api.hf.space",
+        "STOCKGPT_USERNAME": "${STOCKGPT_USERNAME}",
+        "STOCKGPT_PASSWORD": "${STOCKGPT_PASSWORD}",
+        "STOCKGPT_TRADER_DIR": "C:/path/to/your/project/trader-in"
+      }
+    }
+  }
+}
